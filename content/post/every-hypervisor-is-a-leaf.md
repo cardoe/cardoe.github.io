@@ -158,10 +158,11 @@ worth it for three reasons:
   by the server, because the server is what pushes it to the switch. If the
   SVD's VLAN lives in the same model, VMs and baremetal share one binding path
   and one set of tools.
-- **Visible through the API.** The `br-int` local VLAN never leaves the host,
-  and nobody outside it needs to know it. The SVD's VLAN shows up in FRR, in
-  `bridge vlan` and in every EVPN route the host originates, so it's what
-  operators correlate when debugging.
+- **Visible through the API.** The `br-int` local VLAN is purely internal to
+  OVS. The SVD's VLAN is the key that FRR's zebra and the kernel bridge use
+  to tie a VNI to its SVI, and it differs from host to host. Answering "which
+  VLAN is VNI 10042 on compute-17?" is exactly what an operator needs while
+  debugging, and today that means logging in to the host.
 - **Durable state.** An agent restart or a host rebuild finds its allocations
   in the server. It doesn't have to re-derive them from the kernel and hope
   nothing else changed.
@@ -257,7 +258,7 @@ different leaf.
 
 The fabric already joins anything that shares a VNI. What blocks this today
 is that the two features store the VNI in different places. The EVPN plugin
-keeps it as an `evpn_vni` attribute on a Geneve network, while
+keeps it as an `evpn_vni` attribute on an OVN network (normally Geneve), while
 `baremetal-l2vni` reads it from the `segmentation_id` of a `vxlan` segment.
 Neither binder can see the other's network. Storing the VNI in one place
 fixes that.
