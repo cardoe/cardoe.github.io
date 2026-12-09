@@ -28,7 +28,8 @@ on whichever leaf switch the server is cabled to.
 These look like different features, but they are the same thing. Both take a
 fabric-wide VNI, map it to a locally significant VLAN on a VTEP, and let
 BGP EVPN do the rest. The only difference is whether the VTEP is a switch in
-a rack or a Linux bridge on a hypervisor.
+a rack or a Linux bridge on a hypervisor. Every hypervisor that joins the
+fabric through the EVPN agent is a leaf, and Neutron should model it as one.
 
 This post explains why I think that matters, what a shared model could look
 like, and how we could get there in small steps without throwing away any of
