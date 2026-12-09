@@ -43,9 +43,9 @@ the work already done.
 | Locally significant identifier | VLAN on the SVD bridge, in the `vni_vlan_mapping` table | dynamic `vlan` segment on the leaf's `physical_network` |
 | Device doing VNI ↔ VLAN | SVD on each hypervisor (`br-evpn` + `vxlan-evpn`) | leaf / ToR switch (or MLAG pair) |
 | Control plane | FRR on the hypervisor, BGP EVPN | the switch's BGP EVPN |
-| L2VNI pool | `[evpn] evpn_vni_auto_ranges` in the config file | `vxlan` network segment range (API) |
+| L2VNI pool | `[evpn] evpn_vni_auto_ranges` in the config file (proposed) | `vxlan` network segment range (API) |
 | VLAN pool | hardcoded 1–4094, one scope for the whole cloud | `vlan` network segment range per `physical_network` (API) |
-| Where an operator looks | database tables, then `bridge vlan tunnelshow` on each host | `openstack network segment list` and port binding levels |
+| Where an operator looks | database tables, then `bridge vlan tunnelshow` on each host | `openstack network segment list` |
 
 Every row is the same concept, but there are two implementations and two ways
 of looking at it.
@@ -53,7 +53,10 @@ of looking at it.
 The comparison is with the **network** side of the EVPN work, meaning Type-2
 routes and L2VNIs. The `evpn_vni` on a **router** is a different thing: it is
 the L3VNI for Type-5 routes. It has no counterpart in `baremetal-l2vni`, and I
-like it where it is. Nothing in this post proposes changing it.
+like it where it is. Its API stays exactly as it is. Routers do share the SVD
+VLAN pool with networks, though, so the per-host VLAN change below applies to
+router VLANs too. Routers have no segments, so in this phase their per-host
+VLANs would stay internal rather than show up as segments.
 
 ## An SVD is a leaf
 
@@ -100,8 +103,11 @@ that one pool. So a deployment can have at most about 4094 EVPN instances in
 total, even though each hypervisor has its own bridge and its own 4094 VLANs.
 
 If each SVD is treated as its own leaf, the limit becomes 4094 *per
-hypervisor*, and a hypervisor only needs VLANs for the networks and routers
-it actually hosts. The allocator is already most of the way there:
+hypervisor*. A hypervisor only needs VLANs for the networks and routers
+whose datapaths are local to it. In OVN that is more than the networks with a
+port bound there: a network reached through a distributed router is local as
+well, and so is everything on a gateway chassis. That set is still far smaller
+than the whole cloud. The allocator is already most of the way there:
 `VNIVLANAllocator` takes separate `ScopedRange`s for the VNI and the VLAN
 ([change 1000485](https://review.opendev.org/c/openstack/neutron/+/1000485)),
 and the agent's `EvpnSvd` already carries an SVD `index`. A second SVD on the
@@ -117,18 +123,55 @@ other_config:dynamic-routing-bridge-ifname=vl-$index-$VID
 
 The Northbound DB is cluster-wide, so that name, and therefore the VID, has
 to be the same on every chassis. I think this can be solved. For example, the
-interface could be named after the VNI (`vl-10042`, which fits easily in
-IFNAMSIZ), and each agent would map it to whatever VLAN its own SVD uses.
-`loevpn-$VNI` already follows that pattern.
+interface could be named after the VNI alone (`vl-10042`; even `vl-16777215`
+fits in IFNAMSIZ), and each agent would map it to whatever VLAN its own SVD
+uses. `loevpn-$VNI` already follows that pattern. I'd leave the SVD index out
+of the name too: with more than one SVD per host, which SVD carries a VNI can
+also differ from host to host.
 
-This does change one thing. When a port moves to another host, whether by
-live migration or because a router moves to another gateway chassis, it moves
-to a different leaf. So it needs a VLAN from the destination SVD, and the old
-one is released once nothing on the source still uses it. That is not a new
-problem to solve. It is how a baremetal port behaves when it binds behind a
-different leaf, and how a real fabric behaves: the VNI follows the workload
-and the VLAN stays local. Dynamic segments already handle allocating on bind
-and releasing on unbind.
+This does change one thing. When a workload moves to another host, whether
+by live migration or because a router moves to another gateway chassis, it
+moves to a different leaf. It needs a VLAN from the destination SVD, and the
+old one is released once nothing on the source still uses it. That is how a
+baremetal port behaves when it binds behind a different leaf, and how a real
+fabric behaves: the VNI follows the workload and the VLAN stays local.
+
+The trigger is different from baremetal, though. Because of the datapath
+locality above, a chassis can need a VLAN for a network even when no port on
+that network is bound there. So allocation can't hang off port binding alone.
+It has to follow the same datapath events the Type-2 agent series already
+provisions from ([1018667](https://review.opendev.org/c/openstack/neutron/+/1018667)).
+
+### Why the server, and not just the agent?
+
+There's an obvious objection here, and it's a good one. Neutron already has a
+host-local VLAN that it deliberately keeps internal: the OVS agent's local
+VLANs on `br-int`. Once the NB name no longer contains the VID, the server
+doesn't need to know the VID at all. The simplest design would be for each
+agent to pick its VLANs locally, which gets the scale win with no segments,
+no per-host physnets and no ranges.
+
+If we only cared about scale, I'd agree. I think server-owned allocation is
+worth it for three reasons:
+
+- **One binder for VMs and baremetal.** A physical leaf's VLAN *must* be owned
+  by the server, because the server is what pushes it to the switch. If the
+  SVD's VLAN lives in the same model, VMs and baremetal share one binding path
+  and one set of tools.
+- **Visible through the API.** The `br-int` local VLAN never leaves the host,
+  and nobody outside it needs to know it. The SVD's VLAN shows up in FRR, in
+  `bridge vlan` and in every EVPN route the host originates, so it's what
+  operators correlate when debugging.
+- **Durable state.** An agent restart or a host rebuild finds its allocations
+  in the server. It doesn't have to re-derive them from the kernel and hope
+  nothing else changed.
+
+Concretely, the agent would see a datapath become local, ask the server for
+the VLAN for that VNI on its SVD, and get back an allocation the server has
+recorded (as a dynamic segment with a host mapping). It would tell the server
+when the datapath goes away. A per-chassis map in the NB DB is another
+possible transport. Even if we land on local allocation, step 2 below is
+worth doing on its own.
 
 ### 2. Visibility and troubleshooting
 
@@ -150,8 +193,10 @@ $ openstack network segment list --network app-net
 +---------+--------------+------------------+------------+
 ```
 
-Port binding levels then show exactly which path a given port took. Without
-segments, you have to query the database or SSH to each host and read
+Neutron already stores the segment a port is bound to at each binding level
+(`ml2_port_binding_levels.segment_id`), but it isn't exposed through the API.
+Exposing it would show exactly which path a given port took. Without any of
+this, you have to query the database or SSH to each host and read
 `bridge vlan tunnelshow`.
 
 ### 3. Pools belong in the API
@@ -176,19 +221,20 @@ This post is only about the network side. Whether router L3VNIs should come
 from a network segment range as well (I think they should) is a separate
 discussion for a later phase.
 
-### 4. Attach behavior to segments, not networks
+### 4. Configure on segments, not networks
 
 The Type-2 work adds `evpn_vni` and `evpn_rt` as attributes on the network
 ([spec](https://review.opendev.org/c/openstack/neutron-specs/+/1004908),
 [API definition](https://review.opendev.org/c/openstack/neutron-lib/+/1013380)).
-That works for one EVPN attachment per network. But a network can reasonably
-participate in more than one, for example a DCI stretch with its own route
-target. Segment attributes allow that. Network attributes
-allow only one attachment.
+With a single fabric that works: several route targets can be handled as a
+list on the network. I'd still prefer fabric-specific settings to live on the
+segment that represents the fabric, because it keeps the network resource
+small and matches how `provider:*` evolved into multi-segment networks.
 
-Keeping the network resource small and putting fabric-specific properties on
-the segment that represents that fabric also matches how `provider:*` already
-evolved into multi-segment networks.
+The case where this really matters is more than one fabric, where each fabric
+needs its own VNI and route targets. I'll cover that in a follow-up post.
+Segments can't carry extension attributes today, so this would need a new
+API extension either way.
 
 ### 5. VMs and baremetal on the same network
 
@@ -197,18 +243,24 @@ one L2 network:
 
 ```text
                     VXLAN segment, VNI 10042 (fabric-wide)
-             ┌──────────────────┼───────────────────┐
-             │                  │                   │
-   VLAN 117 @ svd-compute-17  VLAN 117 @ svd-compute-22  VLAN 1203 @ leaf-r12
-     (hypervisor SVD)        (hypervisor SVD)        (ToR switch pair)
-             │                  │                   │
-            VM-a               VM-b             baremetal-1
+          ┌─────────────────────────┼─────────────────────────┐
+          │                         │                         │
+  VLAN 117 @ svd-compute-17  VLAN 117 @ svd-compute-22  VLAN 1203 @ leaf-r12
+     (hypervisor SVD)          (hypervisor SVD)        (ToR switch pair)
+          │                         │                         │
+         VM-a                      VM-b                  baremetal-1
 ```
 
 A VM port binds `vxlan → vlan@svd-<host>`, and an Ironic port binds
 `vxlan → vlan@leaf-<rack>`. It is the same hierarchical binding with a
-different leaf. Today each of the two efforts covers only half of this
-picture.
+different leaf.
+
+The fabric already joins anything that shares a VNI. What blocks this today
+is that the two features store the VNI in different places. The EVPN plugin
+keeps it as an `evpn_vni` attribute on a Geneve network, while
+`baremetal-l2vni` reads it from the `segmentation_id` of a `vxlan` segment.
+Neither binder can see the other's network. Storing the VNI in one place
+fixes that.
 
 ## What it could look like
 
@@ -225,34 +277,50 @@ how it could be expressed with segments:
 | `evpn_l2_instances` | port binding levels (`vxlan` → `vlan`) |
 | `vl-$index-$VID` in NB | VNI-derived name in NB, with the VID resolved per chassis by the agent |
 
-None of the OVN, FRR or agent work changes. The OVN options, the agent's
-datapath event handling, the SVD plumbing and the Type-5 router path all stay
-exactly as they are. What changes is where the server keeps its state and how
-that state is shown through the API.
+The OVN integration, the FRR configuration and the SVD plumbing all stay
+as they are. The agent changes in one respect: it learns each VNI's VID
+from the server (as described above) instead of finding it in the NB DB, and
+it tells the server when a datapath becomes local or goes away. Most of the
+change is in where the server keeps its state and how that state is shown
+through the API.
 
 ## The paper cuts
 
 I'm not claiming this works today. Here are the gaps I've run into while
 building `baremetal-l2vni`, and they are what I'd love to fix together:
 
-- **Per-hypervisor physnets mean many ranges.** With one SVD physnet per host,
-  creating one VLAN segment range per host is tedious. We need either a range
-  that applies to a group of physnets or a default range for SVD physnets.
+- **Who owns the SVD VLANs?** A dynamic `vlan` segment is allocated by the ML2
+  VLAN type driver. Since
+  [9bdccd93e3](https://opendev.org/openstack/neutron/commit/9bdccd93e3add56b00a94af05364298a9543fec9),
+  ML2 derives free IDs from `networksegments` itself (unique on type,
+  physnet and segmentation ID), so it no longer fills
+  `ml2_vlan_allocations` with rows. The EVPN plugin meanwhile has its own
+  `vlan_allocations` and `vni_vlan_mapping` tables. Two owners for the same
+  VLANs can hand out the same one twice, so we need exactly one. Either SVD
+  VLANs become ordinary segments and ML2's allocation covers them, or a
+  driver allocates from the EVPN tables and shows the result as segments.
+  This is a design decision, not a paper cut, and I'd like to make it
+  together.
+- **A range per hypervisor.** The VLAN type driver rejects any physnet
+  without a range (`physical_network '...' unknown`), so one SVD physnet per
+  host means one VLAN range per host. That should be one range that applies
+  to every SVD physnet, or something that removes the need for per-host
+  ranges entirely.
+- **The VNI-to-VLAN mapping is 1:1.** If the EVPN tables stay the owner,
+  `vni_vlan_mapping` has to change: it makes both foreign keys unique, so one
+  VNI gets exactly one VLAN. With per-leaf VLANs, one VNI maps to one VLAN
+  *per leaf*.
 - **Segment host mappings come from agent `bridge_mappings`.** The OVN agent
   would need to report its SVD physnet(s) so the segments plugin knows which
   host owns which VLAN segment.
-- **Ports don't record the segment they're bound to.** Neutron infers the
-  segment from the port's subnet, which stops working as soon as a subnet
-  spans several segments. That is the normal case for an EVPN L2 network that
-  reaches VMs and baremetal. Once VLANs are per leaf, the bound segment is
-  exactly what changes when a port migrates, so it should be stored with the
-  binding in the database. Ideally it should also be visible through the API,
-  so users and operators can see which leaf and VLAN a port is on
+- **The bound segment isn't exposed or used.** Neutron stores the segment at
+  each binding level, but the API doesn't show it. IPAM and routed networks
+  still look up the segment from the port's subnet, which stops working once
+  a subnet spans several segments. That is the normal case for an EVPN L2
+  network that reaches VMs and baremetal. Once VLANs are per leaf, the bound
+  segment is exactly what changes when a workload migrates, so it should be
+  visible through the API and used in place of the subnet lookup
   ([RFE 2114451](https://bugs.launchpad.net/neutron/+bug/2114451)).
-- **The VNI-to-VLAN mapping is 1:1.** `vni_vlan_mapping` makes both of its
-  foreign keys unique, so one VNI gets exactly one VLAN. With per-leaf VLANs,
-  one VNI maps to one VLAN *per leaf*. The constraint would become "one
-  mapping per VNI allocation per VLAN physnet."
 - **Hierarchical binding for VM ports under OVN.** `baremetal-l2vni` handles
   VNIC type `baremetal`. Normal VM ports would need the same `vxlan → vlan`
   partial binding, and that code should be shared, not written twice.
@@ -276,15 +344,15 @@ existing users:
 1. **Agree on vocabulary.** Document that a hypervisor SVD is a leaf and that
    its VLANs are leaf-local. I'm happy to extend the data center networks guide
    with an SVD section.
-2. **Decouple the NB interface name from the VID.** Derive it from the VNI and
-   resolve the VID on the agent. This is small, and it unblocks everything
-   after it.
-3. **Scope VLAN allocation per SVD.** Use the existing `ScopedRange` support
-   with a per-host scope, and relax the 1:1 mapping to one VLAN per leaf. The
-   4094 ceiling becomes per hypervisor. A port that migrates takes a VLAN on
-   the destination and releases the old one.
-4. **Record the bound segment on the port.** Store it with the binding, and
-   optionally expose it through the API (RFE 2114451). This helps routed
+2. **Decouple the NB interface name from the VID.** Derive it from the VNI
+   alone and resolve the VID on the agent. This is small, it's useful even if
+   we stop here, and it unblocks everything after it.
+3. **Scope VLAN allocation per SVD.** Decide who owns SVD VLANs, allocate
+   them per host when a datapath becomes local, and release them when it goes
+   away. The 4094 ceiling becomes per hypervisor, for networks and routers
+   alike.
+4. **Expose the bound segment.** Show it through the API, and use it in place
+   of the subnet lookup (RFE 2114451). This helps routed
    networks, `baremetal-l2vni` and EVPN alike.
 5. **Expose the allocations as segments.** Back `evpn_vni` with a `vxlan`
    segment and the per-host VLAN with dynamic `vlan` segments. Move the pools
