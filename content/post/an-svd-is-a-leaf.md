@@ -16,7 +16,7 @@ is excellent work, and the agent side in particular has been hardened a lot
 over the last few months.
 
 The second is the **`baremetal-l2vni`** mechanism driver in
-networking-baremetal, which I wrote, along with the
+networking-baremetal, along with the
 [Data Center Networks](https://docs.openstack.org/neutron/latest/admin/data-center-networks.html)
 admin guide. It attaches Ironic servers to a VXLAN network by binding ports
 hierarchically: a VXLAN segment on top, and a dynamic VLAN segment underneath
@@ -35,16 +35,21 @@ the work already done.
 
 | Concept | EVPN service plugin | `baremetal-l2vni` |
 |---|---|---|
-| Fabric-wide identifier | `evpn_vni` attribute on the router or network | `segmentation_id` of a `vxlan` segment |
+| Fabric-wide identifier (L2VNI) | `evpn_vni` attribute on the network (Type-2) | `segmentation_id` of a `vxlan` segment |
 | Locally significant identifier | VLAN on the SVD bridge, in the `vni_vlan_mapping` table | dynamic `vlan` segment on the leaf's `physical_network` |
 | Device doing VNI ↔ VLAN | SVD on each hypervisor (`br-evpn` + `vxlan-evpn`) | leaf / ToR switch (or MLAG pair) |
 | Control plane | FRR on the hypervisor, BGP EVPN | the switch's BGP EVPN |
-| VNI pool | `[evpn] evpn_vni_auto_ranges` in the config file | `vxlan` network segment range (API) |
+| L2VNI pool | `[evpn] evpn_vni_auto_ranges` in the config file | `vxlan` network segment range (API) |
 | VLAN pool | hardcoded 1–4094, one scope for the whole cloud | `vlan` network segment range per `physical_network` (API) |
 | Where an operator looks | database tables, then `bridge vlan tunnelshow` on each host | `openstack network segment list` and port binding levels |
 
 Every row is the same concept, but there are two implementations and two ways
 of looking at it.
+
+The comparison is with the **network** side of the EVPN work, meaning Type-2
+routes and L2VNIs. The `evpn_vni` on a **router** is a different thing: it is
+the L3VNI for Type-5 routes. It has no counterpart in `baremetal-l2vni`, and I
+like it where it is. Nothing in this post proposes changing it.
 
 ## An SVD is a leaf
 
@@ -158,6 +163,11 @@ existed. Network segment ranges already give us everything here:
 Putting VNIs and VLANs for EVPN into network segment ranges means operators
 learn one mechanism, not two.
 
+Today `evpn_vni_auto_ranges` serves both router L3VNIs and network L2VNIs.
+This post is only about the network side. Whether router L3VNIs should come
+from a network segment range as well (I think they should) is a separate
+discussion for a later phase.
+
 ### 4. Attach behavior to segments, not networks
 
 The Type-2 work adds `evpn_vni` and `evpn_rt` as attributes on the network.
@@ -197,8 +207,8 @@ how it could be expressed with segments:
 
 | Today | With segments |
 |---|---|
-| `evpn_vni` on a network | a `vxlan` segment on the network. `evpn_vni` can stay as convenience API that creates and shows it |
-| `evpn_vni_auto_ranges` (config) | `vxlan` network segment range(s) |
+| `evpn_vni` on a network (L2VNI) | a `vxlan` segment on the network. `evpn_vni` can stay as convenience API that creates and shows it |
+| `evpn_vni_auto_ranges` (config), for networks | `vxlan` network segment range(s) |
 | `_EVPN_VLAN_RANGE` (hardcoded, global) | `vlan` network segment range per SVD `physical_network` |
 | `vni_vlan_mapping` row | dynamic `vlan` segment, mapped to its host through segment host mappings |
 | `evpn_rt` on a network | attribute of the `vxlan` segment |
@@ -243,6 +253,10 @@ Some deployments have more than one VXLAN fabric, and the segment model
 extends to that naturally. But it raises its own questions, so I'll write it
 up separately. Everything in this post stands on its own with a single
 fabric.
+
+The same goes for router L3VNIs. The router `evpn_vni` stays as it is. I'd
+like its pool to come from a network segment range eventually too, but that
+can follow once we agree on the network side.
 
 ## How we could get there together
 
