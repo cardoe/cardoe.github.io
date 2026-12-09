@@ -162,8 +162,8 @@ learn one mechanism, not two.
 
 The Type-2 work adds `evpn_vni` and `evpn_rt` as attributes on the network.
 That works for one EVPN attachment per network. But a network can reasonably
-participate in more than one: two fabrics, a DCI stretch, or a different
-route target per fabric. Segment attributes allow that. Network attributes
+participate in more than one, for example a DCI stretch with its own route
+target. Segment attributes allow that. Network attributes
 allow only one attachment.
 
 Keeping the network resource small and putting fabric-specific properties on
@@ -215,11 +215,6 @@ that state is shown through the API.
 I'm not claiming this works today. Here are the gaps I've run into while
 building `baremetal-l2vni`, and they are what I'd love to fix together:
 
-- **VXLAN has no `physical_network`.** The tunnel type drivers reject
-  `provider:physical_network`, so a deployment can model exactly one VXLAN
-  fabric. My
-  [evpn-vxlan type spec](https://review.opendev.org/c/openstack/neutron-specs/+/952166)
-  proposes a fix.
 - **Per-hypervisor physnets mean many ranges.** With one SVD physnet per host,
   creating one VLAN segment range per host is tedious. We need either a range
   that applies to a group of physnets or a default range for SVD physnets.
@@ -234,104 +229,20 @@ building `baremetal-l2vni`, and they are what I'd love to fix together:
   binding in the database. Ideally it should also be visible through the API,
   so users and operators can see which leaf and VLAN a port is on
   ([RFE 2114451](https://bugs.launchpad.net/neutron/+bug/2114451)).
+- **The VNI-to-VLAN mapping is 1:1.** `vni_vlan_mapping` makes both of its
+  foreign keys unique, so one VNI gets exactly one VLAN. With per-leaf VLANs,
+  one VNI maps to one VLAN *per leaf*. The constraint would become "one
+  mapping per VNI allocation per VLAN physnet."
 - **Hierarchical binding for VM ports under OVN.** `baremetal-l2vni` handles
   VNIC type `baremetal`. Normal VM ports would need the same `vxlan → vlan`
   partial binding, and that code should be shared, not written twice.
 
-## Where this goes next: more than one fabric
+## What I'm leaving for later
 
-Many real deployments have more than one VXLAN fabric: a tenant fabric and a
-storage fabric, or two pools of Ironic nodes on separate fabrics. Once VXLAN
-segments carry a `physical_network` (naming the fabric), the model extends
-naturally to a tree of segments:
-
-```text
-app-net
-├── vxlan  VNI 10042  @ fabric-tenant
-│   ├── vlan 117  @ svd-compute-17
-│   ├── vlan 117  @ svd-compute-22
-│   └── vlan 1203 @ leaf-r12
-└── vxlan  VNI 20042  @ fabric-storage
-    ├── vlan 310  @ leaf-s01
-    └── vlan 310  @ leaf-s02
-```
-
-Each fabric gets its own VNI space and its own route targets, and each leaf
-gets its own VLAN space. Today the parent/child relationship exists only
-implicitly in binding levels. Making it explicit is worth a separate
-discussion, but it falls out of the same model rather than needing new
-network-level API for every fabric.
-
-### VLAN pools belong to a fabric
-
-With two fabrics, it isn't enough for a leaf to have a VLAN range. Neutron
-has to know which fabric each leaf belongs to, so a port bound under
-`fabric-storage` only ever draws from the VLAN ranges of leaves on
-`fabric-storage`. Today nothing records that relationship. The
-`physical_network` names of the VXLAN side and the VLAN side are unrelated
-strings.
-
-I don't have a settled answer here, and I'd really welcome ideas from the
-Neutron team. Here are the options I can see so far:
-
-- **A parent fabric on the `vlan` network segment range.** An optional
-  attribute naming the VXLAN `physical_network` that the range's leaf sits
-  under. This reuses an existing API resource and is visible to operators.
-  Its cost is that the relationship lives on the range, not on the leaf
-  itself.
-- **A physnet-to-fabric map.** A small mapping, from config or a new
-  lightweight resource, that says which fabric each leaf physnet belongs to.
-  It keeps the relationship in one place. But if it lives in config, it has
-  the same visibility problem as `evpn_vni_auto_ranges`, and a new resource
-  means new API.
-- **Let the port tell us.** Ironic already sends the leaf's
-  `physical_network` in the binding profile. It could also send the fabric,
-  either through the Ironic port's `category` field or through a
-  `fabric:leaf` form of the physnet. Hypervisor SVDs would report theirs
-  through the agent. This needs no new Neutron data model, but it puts
-  topology knowledge in each client.
-- **Structured physnet names.** A naming convention such as
-  `fabric-tenant.leaf-r12`. It is the simplest option, but it is a convention
-  rather than a model, and conventions are hard to validate or change later.
-
-Whichever we choose, the binder should be able to pick the right pool and
-reject a binding behind a leaf that isn't on the segment's fabric. That
-rejection is far better than a silent misconfiguration. My bias is toward
-whatever is the most flexible for Neutron while adding the least new
-concepts, and I suspect people closer to the core API will see a better
-option than any of these.
-
-### The allocator the EVPN work built is the right foundation
-
-The EVPN service plugin's `VNIVLANAllocator` is a better base for this than
-the ML2 type driver tables. `ml2_vxlan_allocations` has no notion of
-`physical_network`, so every VNI is global. The new tables already have what
-we need:
-
-- `vni_allocations` is scoped by `physnet`, meaning VNIs are unique **per
-  fabric**;
-- `vlan_allocations` is scoped by `physnet`, meaning VLANs are unique **per
-  leaf**;
-- `vni_vlan_mapping` records which VLAN carries which VNI, the very thing an
-  operator wants to see.
-
-Long term, I'd like a VXLAN-with-fabric type (the evpn-vxlan type proposal)
-to allocate from these tables instead of `ml2_vxlan_allocations`, with
-segments and network segment ranges as the API view over them. Then the EVPN
-service plugin and `baremetal-l2vni` share not just a model but the same
-allocation code.
-
-Two things would need to change for that:
-
-- **The mapping has to be 1:N.** `vni_vlan_mapping` currently makes both
-  foreign keys unique, so one VNI gets exactly one VLAN. With per-leaf VLANs,
-  one VNI maps to one VLAN *per leaf*. The constraint would become "one
-  mapping per VNI allocation per VLAN physnet."
-- **One owner per VLAN physnet.** `vlan_allocations` and
-  `ml2_vlan_allocations` are separate tables. If a leaf's physnet is used by
-  both the VLAN type driver and the EVPN binder, they could hand out the same
-  VLAN twice. Either a physnet belongs to exactly one of them, or the two
-  converge on one table.
+Some deployments have more than one VXLAN fabric, and the segment model
+extends to that naturally. But it raises its own questions, so I'll write it
+up separately. Everything in this post stands on its own with a single
+fabric.
 
 ## How we could get there together
 
@@ -345,8 +256,9 @@ existing users:
    resolve the VID on the agent. This is small, and it unblocks everything
    after it.
 3. **Scope VLAN allocation per SVD.** Use the existing `ScopedRange` support
-   with a per-host scope. The 4094 ceiling becomes per hypervisor. A port
-   that migrates takes a VLAN on the destination and releases the old one.
+   with a per-host scope, and relax the 1:1 mapping to one VLAN per leaf. The
+   4094 ceiling becomes per hypervisor. A port that migrates takes a VLAN on
+   the destination and releases the old one.
 4. **Record the bound segment on the port.** Store it with the binding, and
    optionally expose it through the API (RFE 2114451). This helps routed
    networks, `baremetal-l2vni` and EVPN alike.
@@ -356,10 +268,6 @@ existing users:
 6. **Move EVPN options to the segment.** Start with the route target.
 7. **Share the binding code.** One `vxlan → vlan` hierarchical binder used for
    both hypervisor SVDs and physical leaves.
-8. **Multiple fabrics.** `physical_network` on VXLAN segments, building on the
-   evpn-vxlan type proposal. Tie each leaf's VLAN ranges to its fabric, and
-   back the type with `vni_allocations` / `vlan_allocations` /
-   `vni_vlan_mapping` (made 1:N) instead of `ml2_vxlan_allocations`.
 
 I don't want to replace the EVPN service plugin with `baremetal-l2vni`, or the
 other way around. I want Neutron to have one model of the fabric that both of
@@ -369,8 +277,8 @@ mostly agreeing on the model.
 
 The steps above are a starting point, not a finished design. What I care
 about is that Neutron ends up with the best approach: one that is flexible
-enough for hypervisor SVDs, physical leaves and multiple fabrics, without
-piling on complexity for operators who have just one of them. If there's a
+enough for both hypervisor SVDs and physical leaves, without piling on
+complexity for operators who only have one of them. If there's a
 simpler way to get there than what I've sketched here, I'd much rather we
 build that.
 
