@@ -1,5 +1,5 @@
 ---
-title: "An SVD Is a Leaf: One Model for EVPN in Neutron"
+title: "Every Hypervisor Is a Leaf: Modeling EVPN in Neutron with Segments"
 date: 2026-12-09
 draft: true
 tags: ["openstack", "neutron", "evpn", "vxlan", "ironic", "networking"]

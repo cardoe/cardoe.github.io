@@ -1,12 +1,12 @@
 ---
-title: "An SVD Is a Leaf, Part 2: More Than One Fabric"
+title: "Every Hypervisor Is a Leaf, Part 2: More Than One Fabric"
 date: 2026-12-09
 draft: true
 tags: ["openstack", "neutron", "evpn", "vxlan", "ironic", "networking"]
 summary: "A follow-up on modeling EVPN in Neutron with segments: what changes when a deployment has more than one VXLAN fabric."
 ---
 
-In [part one](/2026/12/an-svd-is-a-leaf/) I argued that a hypervisor running
+In [part one]({{< ref "every-hypervisor-is-a-leaf.md" >}}) I argued that a hypervisor running
 a Single VXLAN Device is a leaf in the fabric, and that Neutron should model
 it the same way it models a physical leaf: a `vxlan` segment for the VNI, with
 dynamic `vlan` segments under it for each leaf's local VLAN. That post assumes
