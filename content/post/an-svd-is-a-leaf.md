@@ -110,6 +110,15 @@ interface could be named after the VNI (`vl-10042`, which fits easily in
 IFNAMSIZ), and each agent would map it to whatever VLAN its own SVD uses.
 `loevpn-$VNI` already follows that pattern.
 
+This does change one thing. When a port moves to another host, whether by
+live migration or because a router moves to another gateway chassis, it moves
+to a different leaf. So it needs a VLAN from the destination SVD, and the old
+one is released once nothing on the source still uses it. That is not a new
+problem to solve. It is how a baremetal port behaves when it binds behind a
+different leaf, and how a real fabric behaves: the VNI follows the workload
+and the VLAN stays local. Dynamic segments already handle allocating on bind
+and releasing on unbind.
+
 ### 2. Visibility and troubleshooting
 
 When a tenant reports "my VM on compute-17 can't reach the baremetal box,"
@@ -218,9 +227,13 @@ building `baremetal-l2vni`, and they are what I'd love to fix together:
   would need to report its SVD physnet(s) so the segments plugin knows which
   host owns which VLAN segment.
 - **Ports don't record the segment they're bound to.** Neutron infers the
-  segment from the IP address, which breaks when VMs and baremetal share an L2
-  network
-  ([bug 2114451](https://bugs.launchpad.net/neutron/+bug/2114451)).
+  segment from the port's subnet, which stops working as soon as a subnet
+  spans several segments. That is the normal case for an EVPN L2 network that
+  reaches VMs and baremetal. Once VLANs are per leaf, the bound segment is
+  exactly what changes when a port migrates, so it should be stored with the
+  binding in the database. Ideally it should also be visible through the API,
+  so users and operators can see which leaf and VLAN a port is on
+  ([RFE 2114451](https://bugs.launchpad.net/neutron/+bug/2114451)).
 - **Hierarchical binding for VM ports under OVN.** `baremetal-l2vni` handles
   VNIC type `baremetal`. Normal VM ports would need the same `vxlan → vlan`
   partial binding, and that code should be shared, not written twice.
@@ -261,14 +274,18 @@ existing users:
    resolve the VID on the agent. This is small, and it unblocks everything
    after it.
 3. **Scope VLAN allocation per SVD.** Use the existing `ScopedRange` support
-   with a per-host scope. The 4094 ceiling becomes per hypervisor.
-4. **Expose the allocations as segments.** Back `evpn_vni` with a `vxlan`
+   with a per-host scope. The 4094 ceiling becomes per hypervisor. A port
+   that migrates takes a VLAN on the destination and releases the old one.
+4. **Record the bound segment on the port.** Store it with the binding, and
+   optionally expose it through the API (RFE 2114451). This helps routed
+   networks, `baremetal-l2vni` and EVPN alike.
+5. **Expose the allocations as segments.** Back `evpn_vni` with a `vxlan`
    segment and the per-host VLAN with dynamic `vlan` segments. Move the pools
    to network segment ranges, and keep `evpn_vni` as convenience API.
-5. **Move EVPN options to the segment.** Start with the route target.
-6. **Share the binding code.** One `vxlan → vlan` hierarchical binder used for
+6. **Move EVPN options to the segment.** Start with the route target.
+7. **Share the binding code.** One `vxlan → vlan` hierarchical binder used for
    both hypervisor SVDs and physical leaves.
-7. **Multiple fabrics.** `physical_network` on VXLAN segments, building on the
+8. **Multiple fabrics.** `physical_network` on VXLAN segments, building on the
    evpn-vxlan type proposal.
 
 I don't want to replace the EVPN service plugin with `baremetal-l2vni`, or the
