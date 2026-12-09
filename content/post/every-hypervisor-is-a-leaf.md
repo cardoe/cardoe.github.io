@@ -123,11 +123,11 @@ other_config:dynamic-routing-bridge-ifname=vl-$index-$VID
 
 The Northbound DB is cluster-wide, so that name, and therefore the VID, has
 to be the same on every chassis. I think this can be solved. For example, the
-interface could be named after the VNI alone (`vl-10042`; even `vl-16777215`
-fits in IFNAMSIZ), and each agent would map it to whatever VLAN its own SVD
-uses. `loevpn-$VNI` already follows that pattern. I'd leave the SVD index out
-of the name too: with more than one SVD per host, which SVD carries a VNI can
-also differ from host to host.
+interface could be named after the SVD index and the VNI (`vl-$index-$VNI`,
+for example `vl-0-10042`; even `vl-1-16777215` fits in IFNAMSIZ), and each
+agent would map it to whatever VLAN its own SVD uses. The index is already
+the same on every hypervisor in a deployment, so the name stays
+host-independent. `loevpn-$VNI` already follows the same pattern.
 
 This does change one thing. When a workload moves to another host, whether
 by live migration or because a router moves to another gateway chassis, it
@@ -275,7 +275,7 @@ how it could be expressed with segments:
 | `vni_vlan_mapping` row | dynamic `vlan` segment, mapped to its host through segment host mappings |
 | `evpn_rt` on a network | attribute of the `vxlan` segment |
 | `evpn_l2_instances` | port binding levels (`vxlan` → `vlan`) |
-| `vl-$index-$VID` in NB | VNI-derived name in NB, with the VID resolved per chassis by the agent |
+| `vl-$index-$VID` in NB | `vl-$index-$VNI` in NB, with the VID resolved per chassis by the agent |
 
 The OVN integration, the FRR configuration and the SVD plumbing all stay
 as they are. The agent changes in one respect: it learns each VNI's VID
@@ -344,8 +344,8 @@ existing users:
 1. **Agree on vocabulary.** Document that a hypervisor SVD is a leaf and that
    its VLANs are leaf-local. I'm happy to extend the data center networks guide
    with an SVD section.
-2. **Decouple the NB interface name from the VID.** Derive it from the VNI
-   alone and resolve the VID on the agent. This is small, it's useful even if
+2. **Decouple the NB interface name from the VID.** Derive it from the SVD
+   index and the VNI, and resolve the VID on the agent. This is small, it's useful even if
    we stop here, and it unblocks everything after it.
 3. **Scope VLAN allocation per SVD.** Decide who owns SVD VLANs, allocate
    them per host when a datapath becomes local, and release them when it goes
