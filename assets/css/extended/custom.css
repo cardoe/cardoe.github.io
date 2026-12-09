@@ -1,0 +1,14 @@
+/* Use more of a wide monitor. PaperMod defaults: nav 1024px, main 720px. */
+:root {
+    --nav-width: 1200px;
+    --main-width: 900px;
+}
+
+/* Keep long-form prose at a comfortable line length while code blocks,
+   tables and images get the full content width. */
+.post-content > p,
+.post-content > ul,
+.post-content > ol,
+.post-content > blockquote {
+    max-width: 78ch;
+}
