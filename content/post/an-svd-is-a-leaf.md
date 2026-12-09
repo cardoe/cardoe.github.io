@@ -9,14 +9,17 @@ summary: "Neutron is growing EVPN support in two places at once. They solve the 
 Neutron is gaining EVPN support from two directions right now.
 
 The first is the in-tree **EVPN service plugin** together with the OVN agent's
-EVPN extension. It started with Type-5 routes for routers and is now adding
-Type-2 routes for networks. Each hypervisor runs FRR and a *Single VXLAN
+EVPN extension. It started with Type-5 routes for routers
+([spec](https://review.opendev.org/c/openstack/neutron-specs/+/982256)) and is now adding Type-2 routes for
+networks ([spec](https://review.opendev.org/c/openstack/neutron-specs/+/1004908)). Each hypervisor runs FRR and a *Single VXLAN
 Device* (SVD), and OVN hands MAC/IP bindings to the fabric through it. This
 is excellent work, and the agent side in particular has been hardened a lot
 over the last few months.
 
-The second is the **`baremetal-l2vni`** mechanism driver in
-networking-baremetal, along with the
+The second is the
+[**`baremetal-l2vni`**](https://docs.openstack.org/networking-baremetal/latest/configuration/ml2/l2vni-mechanism-driver.html)
+mechanism driver in networking-baremetal
+([code](https://opendev.org/openstack/networking-baremetal/src/commit/077de76df258547fa9c11f9a44a5ff1e182423dd/networking_baremetal/plugins/ml2/baremetal_l2vni_mapping.py)), along with the
 [Data Center Networks](https://docs.openstack.org/neutron/latest/admin/data-center-networks.html)
 admin guide. It attaches Ironic servers to a VXLAN network by binding ports
 hierarchically: a VXLAN segment on top, and a dynamic VLAN segment underneath
@@ -81,7 +84,8 @@ own and show, just like we already do for leaf switches.
 
 ### 1. VLAN scale
 
-Today the VLAN pool used by the EVPN service plugin is a single scope:
+Today the VLAN pool used by the EVPN service plugin is a single scope
+([`evpn_db.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/db/evpn_db.py#L34-L39)):
 
 ```python
 # neutron/db/evpn_db.py
@@ -103,7 +107,8 @@ and the agent's `EvpnSvd` already carries an SVD `index`. A second SVD on the
 same host is just a second leaf.
 
 There is one real obstacle, and I want to be upfront about it. The server
-writes the VLAN-derived interface name into the OVN logical switch:
+writes the VLAN-derived interface name into the OVN logical switch
+([`commands.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/services/evpn/commands.py#L81-L83)):
 
 ```text
 other_config:dynamic-routing-bridge-ifname=vl-$index-$VID
@@ -150,7 +155,9 @@ segments, you have to query the database or SSH to each host and read
 
 ### 3. Pools belong in the API
 
-`evpn_vni_auto_ranges` is a config file option that does the same job as the
+`evpn_vni_auto_ranges` (proposed for routers in
+[1016410](https://review.opendev.org/c/openstack/neutron/+/1016410) and for networks in
+[1016590](https://review.opendev.org/c/openstack/neutron/+/1016590)) is a config file option that does the same job as the
 ML2 `vni_ranges` option did before
 [network segment ranges](https://docs.openstack.org/neutron/latest/admin/config-network-segment-ranges.html)
 existed. Network segment ranges already give us everything here:
@@ -170,7 +177,9 @@ discussion for a later phase.
 
 ### 4. Attach behavior to segments, not networks
 
-The Type-2 work adds `evpn_vni` and `evpn_rt` as attributes on the network.
+The Type-2 work adds `evpn_vni` and `evpn_rt` as attributes on the network
+([spec](https://review.opendev.org/c/openstack/neutron-specs/+/1004908),
+[API definition](https://review.opendev.org/c/openstack/neutron-lib/+/1013380)).
 That works for one EVPN attachment per network. But a network can reasonably
 participate in more than one, for example a DCI stretch with its own route
 target. Segment attributes allow that. Network attributes
@@ -299,3 +308,40 @@ build that.
 If this resonates, or if you think I've got something wrong, I'd really like
 to talk it through, whether in review, on the mailing list, at the Neutron
 drivers meeting or at the next PTG.
+
+## References
+
+**Specs**
+
+- [BGP EVPN Type-5 route support](https://review.opendev.org/c/openstack/neutron-specs/+/982256) (routers, L3VNI)
+- [BGP EVPN Type-2 route advertisement](https://review.opendev.org/c/openstack/neutron-specs/+/1004908) (networks, L2VNI)
+- [EVPN Type-5 with distributed routing](https://review.opendev.org/c/openstack/neutron-specs/+/1004590)
+- [Underlay VXLAN support / evpn-vxlan type](https://review.opendev.org/c/openstack/neutron-specs/+/952166)
+
+**EVPN Type-2 (network) series in review**
+
+- [neutron-lib: EVPN Type-2 network API definition](https://review.opendev.org/c/openstack/neutron-lib/+/1013380)
+- [Add database model for L2 EVPN instances](https://review.opendev.org/c/openstack/neutron/+/1012742)
+- [Add configurable automatic VNI ranges for Type-5](https://review.opendev.org/c/openstack/neutron/+/1016410)
+- [Add configurable automatic VNI range for Type-2](https://review.opendev.org/c/openstack/neutron/+/1016590)
+- [Add OVN command to set Type-2 network EVPN options](https://review.opendev.org/c/openstack/neutron/+/1019532)
+- [Wire Type-2 network EVPN options via ovn_client](https://review.opendev.org/c/openstack/neutron/+/1019533)
+- [Provision EVPN Type-2 interfaces from datapath events](https://review.opendev.org/c/openstack/neutron/+/1018667)
+- [Reconcile EVPN Type-2 route targets in FRR](https://review.opendev.org/c/openstack/neutron/+/1018668)
+
+**Allocator and SVD**
+
+- [Use separate VNI and VLAN ScopedRanges in VNIVLANAllocator](https://review.opendev.org/c/openstack/neutron/+/1000485) (merged)
+- [`vni_vlan_allocator.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/db/vni_vlan_allocator.py) and
+  [`vxlan_vlan_allocations.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/db/models/vxlan_vlan_allocations.py)
+- [`agent/linux/svd.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/agent/linux/svd.py) and
+  [`agent/ovn/extensions/evpn/svd.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/agent/ovn/extensions/evpn/svd.py)
+- [Map L3 VNIs above 4094 to their VLAN](https://review.opendev.org/c/openstack/neutron/+/1012270)
+- [Remove the VNI mapping before its VLAN on the SVD](https://review.opendev.org/c/openstack/neutron/+/1013409)
+
+**Baremetal side**
+
+- [Data Center Networks admin guide](https://docs.openstack.org/neutron/latest/admin/data-center-networks.html)
+- [`baremetal-l2vni` driver documentation](https://docs.openstack.org/networking-baremetal/latest/configuration/ml2/l2vni-mechanism-driver.html)
+- [Ironic EVPN support spec](https://review.opendev.org/c/openstack/ironic-specs/+/959401)
+- [RFE 2114451: ports should reference the segment they are bound to](https://bugs.launchpad.net/neutron/+bug/2114451)

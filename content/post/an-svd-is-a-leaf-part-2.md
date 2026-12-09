@@ -15,7 +15,8 @@ a single VXLAN fabric. This one looks at what comes next.
 Many real deployments have more than one VXLAN fabric: a tenant fabric and a
 storage fabric, or two pools of Ironic nodes cabled to separate fabrics.
 Neutron can't express that today. The tunnel type drivers reject
-`provider:physical_network`, so every VXLAN segment belongs to one implicit,
+`provider:physical_network`
+([`type_tunnel.py`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/plugins/ml2/drivers/type_tunnel.py#L159-L163)), so every VXLAN segment belongs to one implicit,
 global fabric, and every VNI comes from one global pool. My
 [evpn-vxlan type spec](https://review.opendev.org/c/openstack/neutron-specs/+/952166)
 proposes a way to lift that restriction. This post is about how the rest of
@@ -84,10 +85,13 @@ option than any of these.
 
 ## The allocator the EVPN work built is the right foundation
 
-The EVPN service plugin's `VNIVLANAllocator` is a better base for this than
+The EVPN service plugin's
+[`VNIVLANAllocator`](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/db/vni_vlan_allocator.py) is a better base for this than
 the ML2 type driver tables. `ml2_vxlan_allocations` has no notion of
 `physical_network`, so every VNI is global. The new tables already have what
-we need:
+we need
+([models](https://opendev.org/openstack/neutron/src/commit/6cd3ef4da140ea5ef35a416c5d9c132b5ee8c0f6/neutron/db/models/vxlan_vlan_allocations.py),
+[separate VNI and VLAN scopes](https://review.opendev.org/c/openstack/neutron/+/1000485)):
 
 - `vni_allocations` is scoped by `physnet`, meaning VNIs are unique **per
   fabric**;
