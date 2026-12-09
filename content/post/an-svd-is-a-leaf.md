@@ -269,10 +269,37 @@ has to know which fabric each leaf belongs to, so a port bound under
 `fabric-storage` only ever draws from the VLAN ranges of leaves on
 `fabric-storage`. Today nothing records that relationship. The
 `physical_network` names of the VXLAN side and the VLAN side are unrelated
-strings. An optional parent fabric on a `vlan` network segment range (or a
-small physnet-to-fabric map) would let the binder pick the right pool, and
+strings.
+
+I don't have a settled answer here, and I'd really welcome ideas from the
+Neutron team. Here are the options I can see so far:
+
+- **A parent fabric on the `vlan` network segment range.** An optional
+  attribute naming the VXLAN `physical_network` that the range's leaf sits
+  under. This reuses an existing API resource and is visible to operators.
+  Its cost is that the relationship lives on the range, not on the leaf
+  itself.
+- **A physnet-to-fabric map.** A small mapping, from config or a new
+  lightweight resource, that says which fabric each leaf physnet belongs to.
+  It keeps the relationship in one place. But if it lives in config, it has
+  the same visibility problem as `evpn_vni_auto_ranges`, and a new resource
+  means new API.
+- **Let the port tell us.** Ironic already sends the leaf's
+  `physical_network` in the binding profile. It could also send the fabric,
+  either through the Ironic port's `category` field or through a
+  `fabric:leaf` form of the physnet. Hypervisor SVDs would report theirs
+  through the agent. This needs no new Neutron data model, but it puts
+  topology knowledge in each client.
+- **Structured physnet names.** A naming convention such as
+  `fabric-tenant.leaf-r12`. It is the simplest option, but it is a convention
+  rather than a model, and conventions are hard to validate or change later.
+
+Whichever we choose, the binder should be able to pick the right pool and
 reject a binding behind a leaf that isn't on the segment's fabric. That
-rejection is far better than a silent misconfiguration.
+rejection is far better than a silent misconfiguration. My bias is toward
+whatever is the most flexible for Neutron while adding the least new
+concepts, and I suspect people closer to the core API will see a better
+option than any of these.
 
 ### The allocator the EVPN work built is the right foundation
 
@@ -339,6 +366,13 @@ other way around. I want Neutron to have one model of the fabric that both of
 them, and every switch vendor driver, can plug into. The hard engineering
 (OVN integration, FRR, the SVD plumbing) is already done. What's left is
 mostly agreeing on the model.
+
+The steps above are a starting point, not a finished design. What I care
+about is that Neutron ends up with the best approach: one that is flexible
+enough for hypervisor SVDs, physical leaves and multiple fabrics, without
+piling on complexity for operators who have just one of them. If there's a
+simpler way to get there than what I've sketched here, I'd much rather we
+build that.
 
 If this resonates, or if you think I've got something wrong, I'd really like
 to talk it through, whether in review, on the mailing list, at the Neutron
